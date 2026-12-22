@@ -236,7 +236,7 @@ pub struct RecordStore {
     records: Vec<StoredRecord>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 struct StoredRecord {
     package: String,
     package_version: Option<String>,
@@ -262,23 +262,28 @@ impl RecordStore {
 
     /// Keeps the records of one records build for the crates whose canonical manifest
     /// directories `crates` lists.
+    ///
+    /// The records are sorted, because cargo reports artifacts in the order it finished them
+    /// and every covered crate is rebuilt when the bytes of its store change.
     pub fn new(records: &[RawSourceRecord], crates: impl IntoIterator<Item = PathBuf>) -> Self {
         let mut crates = crates.into_iter().collect::<Vec<_>>();
         crates.sort();
         crates.dedup();
+        let mut records = records
+            .iter()
+            .map(|record| StoredRecord {
+                package: record.package.name.clone(),
+                package_version: record.package.version.clone(),
+                module: record.module.clone(),
+                slots: record.slots.clone(),
+                json: String::from_utf8_lossy(&record.json).into_owned(),
+            })
+            .collect::<Vec<_>>();
+        records.sort();
         Self {
             version: Self::VERSION,
             crates,
-            records: records
-                .iter()
-                .map(|record| StoredRecord {
-                    package: record.package.name.clone(),
-                    package_version: record.package.version.clone(),
-                    module: record.module.clone(),
-                    slots: record.slots.clone(),
-                    json: String::from_utf8_lossy(&record.json).into_owned(),
-                })
-                .collect(),
+            records,
         }
     }
 
@@ -379,6 +384,32 @@ mod tests {
             .expect("a store of this version reads back");
 
         assert_eq!(read.records(), records);
+    }
+
+    #[test]
+    fn the_order_records_were_read_in_does_not_change_the_store() {
+        let record = |package: &str, module: &str, name: &str| RawSourceRecord {
+            package: PackageInfo::new(package, None),
+            module: module.to_owned(),
+            slots: Vec::new(),
+            json: format!(r#"{{"record":{{"id":"$self::{name}"}}}}"#).into_bytes(),
+        };
+        let mut records = vec![
+            record("units", "units::length", "Metre"),
+            record("app", "app::shapes", "Point"),
+            record("app", "app::shapes", "Line"),
+        ];
+        let store = |records: &[RawSourceRecord]| {
+            RecordStore::new(records, [PathBuf::from("/work/app")])
+                .to_json()
+                .expect("the store serializes")
+        };
+
+        let first = store(&records);
+        records.rotate_left(1);
+        assert_eq!(store(&records), first);
+        records.reverse();
+        assert_eq!(store(&records), first);
     }
 
     #[test]

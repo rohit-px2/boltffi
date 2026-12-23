@@ -89,6 +89,7 @@ mod name;
 mod op;
 mod primitive;
 mod reachable;
+mod record_directory;
 mod reference;
 mod source_fragment;
 mod source_record;
@@ -140,6 +141,7 @@ pub use op::{
 };
 pub use primitive::{IntegerRepr, Primitive};
 pub use reachable::reachable_from;
+pub use record_directory::{RecordDirectory, WorkspaceRecords};
 pub use reference::DeclarationShape;
 pub use source_fragment::{
     SELF_ID, SLOT_ID_PREFIX, SourceFragment, SourceFragmentError, TypeNode, aggregate_invocation,

@@ -227,8 +227,9 @@ impl std::error::Error for SourceRecordError {}
 /// which declaration every type it names resolves to, as rustc resolved it, whatever
 /// spelling the signature uses.
 ///
-/// Workspaces that share a build directory keep one store each, and a store lists the
-/// crates it covers, so a crate never reads the records of another workspace.
+/// Workspaces that share a build directory keep one store each (see
+/// [`RecordDirectory`](super::RecordDirectory)), and a store lists the crates it covers, so a
+/// crate never reads the records of another workspace.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RecordStore {
     version: u32,
@@ -287,17 +288,6 @@ impl RecordStore {
         }
     }
 
-    /// The file name of the store for the workspace whose canonical root is `workspace_root`.
-    pub fn file_name(workspace_root: &Path) -> String {
-        let hash = workspace_root
-            .to_string_lossy()
-            .bytes()
-            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-            });
-        format!("{hash:016x}.json")
-    }
-
     /// Returns whether the store holds the records of the crate whose canonical manifest
     /// directory is `manifest_directory`.
     pub fn covers(&self, manifest_directory: &Path) -> bool {
@@ -335,24 +325,31 @@ impl RecordStore {
     ///
     /// The store keeps every record. It keeps only the covered crates inside `root`, as
     /// paths relative to `root`, so the store names no folder of the packing machine.
-    /// The relative paths use `/`, so a store packed on Windows reads on other hosts.
     pub fn portable(mut self, root: &Path) -> Self {
         self.crates = self
             .crates
             .iter()
-            .filter_map(|covered| covered.strip_prefix(root).ok())
-            .map(|relative| {
-                let parts: Vec<_> = relative.iter().map(|part| part.to_string_lossy()).collect();
-                PathBuf::from(parts.join("/"))
-            })
+            .filter_map(|covered| relative(root, covered))
             .collect();
+        self
+    }
+
+    /// The store with each covered crate inside `root` as a path relative to it. A crate
+    /// elsewhere, such as one from a registry, stays absolute.
+    pub fn relative_to(mut self, root: &Path) -> Self {
+        for covered in &mut self.crates {
+            if let Some(inside) = relative(root, covered) {
+                *covered = inside;
+            }
+        }
+        self.crates.sort();
         self
     }
 
     /// The store with each relative covered crate resolved against `base`.
     ///
-    /// A portable store lists its crates relative to the copied crate folder. An absolute
-    /// entry stays as it is.
+    /// A portable store lists its crates relative to the copied crate folder, and a store in
+    /// a build directory relative to its workspace. An absolute entry stays as it is.
     pub fn resolved_against(mut self, base: &Path) -> Self {
         for covered in &mut self.crates {
             if covered.is_relative() {
@@ -364,6 +361,14 @@ impl RecordStore {
         self.crates.dedup();
         self
     }
+}
+
+/// `path` relative to `root`, or `None` when it lies elsewhere. The parts are joined with
+/// `/`, so a store written on Windows reads on other hosts.
+fn relative(root: &Path, path: &Path) -> Option<PathBuf> {
+    let inside = path.strip_prefix(root).ok()?;
+    let parts: Vec<_> = inside.iter().map(|part| part.to_string_lossy()).collect();
+    Some(PathBuf::from(parts.join("/")))
 }
 
 #[cfg(test)]
@@ -460,12 +465,16 @@ mod tests {
     }
 
     #[test]
-    fn each_workspace_keeps_its_own_store_file() {
-        let first = RecordStore::file_name(Path::new("/work/first"));
+    fn a_store_relative_to_its_workspace_still_covers_every_crate() {
+        let crates = ["/work/app", "/work/app/units", "/registry/dep-1.0.0"].map(PathBuf::from);
+        let store = RecordStore::new(&[], crates.clone()).relative_to(Path::new("/work/app"));
 
-        assert_eq!(first, RecordStore::file_name(Path::new("/work/first")));
-        assert_ne!(first, RecordStore::file_name(Path::new("/work/second")));
-        assert!(first.ends_with(".json"));
+        let text = store.to_json().expect("the store serializes");
+        assert!(!text.contains("/work"), "{text}");
+        let read = store.resolved_against(Path::new("/work/app"));
+        for covered in &crates {
+            assert!(read.covers(covered), "{}", covered.display());
+        }
     }
 
     fn frame(package: &str, version: &str, module: &str, slots: &[&str], json: &[u8]) -> Vec<u8> {

@@ -10,8 +10,8 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
 use super::{
-    Build, Entry, REPR_ARG_OF, Reached, Reference, crate_name, lane_path, raw_json, selected_id,
-    spelled_slots, spelling,
+    Build, Entry, REPR_ARG_OF, Reached, Reference, build_directory, crate_name, lane_path,
+    raw_json, selected_id, spelled_slots, spelling,
 };
 use crate::capture::{self, Fragments};
 
@@ -53,30 +53,29 @@ impl Store {
         }
         let crate_directory =
             std::fs::canonicalize(std::env::var_os("CARGO_MANIFEST_DIR")?).ok()?;
+        let covering = |store: &Rc<Self>| store.contents.covers(&crate_directory);
         let portable = std::env::var_os(RecordStore::PORTABLE_ENV)
             .map(PathBuf::from)
-            .and_then(Self::load)
-            .filter(|store| store.contents.covers(&crate_directory));
+            .and_then(Self::portable)
+            .filter(covering);
         if portable.is_some() {
             return portable;
         }
-        let directory = Path::new(env!("OUT_DIR"))
-            .ancestors()
-            .map(|directory| directory.join(RecordStore::DIRECTORY))
-            .find(|directory| directory.is_dir())?;
-        std::fs::read_dir(directory)
-            .ok()?
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "json")
-            })
-            .filter_map(Self::load)
-            .filter(|store| store.contents.covers(&crate_directory))
+        build_directory::records()?
+            .workspaces()
+            .iter()
+            .filter_map(|records| Self::load(records.store_file(), records.workspace()))
+            .filter(covering)
             .max_by_key(|store| store.modified)
     }
 
-    fn load(path: PathBuf) -> Option<Rc<Self>> {
+    /// Loads a portable store, which lists its crates relative to its own folder.
+    fn portable(path: PathBuf) -> Option<Rc<Self>> {
+        let folder = std::fs::canonicalize(path.parent()?).ok()?;
+        Self::load(path, &folder)
+    }
+
+    fn load(path: PathBuf, base: &Path) -> Option<Rc<Self>> {
         let modified = std::fs::metadata(&path)
             .and_then(|metadata| metadata.modified())
             .ok()?;
@@ -85,7 +84,7 @@ impl Store {
             match loaded.get(&path) {
                 Some(cached) if cached.modified == modified => cached.store.clone(),
                 _ => {
-                    let store = Self::read(path.clone(), modified).map(Rc::new);
+                    let store = Self::read(path.clone(), base, modified).map(Rc::new);
                     let cached = Loaded {
                         modified,
                         store: store.clone(),
@@ -97,12 +96,10 @@ impl Store {
         })
     }
 
-    /// Reads one store file. A portable store lists its crates relative to its own
-    /// folder, so the read resolves them against that folder.
-    fn read(path: PathBuf, modified: SystemTime) -> Option<Self> {
-        let folder = std::fs::canonicalize(path.parent()?).ok()?;
-        let contents = RecordStore::from_json(&std::fs::read_to_string(&path).ok()?)?
-            .resolved_against(&folder);
+    /// Reads one store file, whose relative crates start from `base`.
+    fn read(path: PathBuf, base: &Path, modified: SystemTime) -> Option<Self> {
+        let contents =
+            RecordStore::from_json(&std::fs::read_to_string(&path).ok()?)?.resolved_against(base);
         let records = contents.records();
         let by_fragment = records
             .iter()
@@ -390,14 +387,14 @@ mod tests {
         let generated = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
 
         write(&path, &[record("Point")], generated);
-        let read = Store::load(path.clone()).expect("the store loads");
-        let unchanged = Store::load(path.clone()).expect("the store loads");
+        let read = Store::load(path.clone(), Path::new("/work")).expect("the store loads");
+        let unchanged = Store::load(path.clone(), Path::new("/work")).expect("the store loads");
         write(
             &path,
             &[record("Point"), record("Line")],
             generated + Duration::from_secs(1),
         );
-        let regenerated = Store::load(path.clone()).expect("the store loads");
+        let regenerated = Store::load(path.clone(), Path::new("/work")).expect("the store loads");
         fs::remove_file(&path).expect("the store is removed");
 
         assert!(

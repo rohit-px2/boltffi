@@ -17,6 +17,7 @@
 //! a lane chain, and checks in const context that each spelling still resolves to the
 //! declaration the store recorded. Lowering and expansion are the same either way.
 
+mod build_directory;
 mod store;
 
 use std::collections::{HashMap, HashSet};

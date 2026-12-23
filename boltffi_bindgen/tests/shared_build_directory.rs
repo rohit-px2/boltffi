@@ -4,6 +4,7 @@ use std::process::{Command, Output};
 
 use boltffi_bindgen::generate::Generation;
 use boltffi_bindgen::target::Target;
+use boltffi_binding::RecordStore;
 
 const DECLARED_NAMES: &str = r#"
 boltffi::scaffolding!();
@@ -43,6 +44,9 @@ pub fn echo(point: Coordinate) -> Coordinate {
 }
 "#;
 
+/// The marker that names the workspace of a records folder, and the lock of its writers.
+const UNTRACKED: [&str; 2] = ["boltffi/records/0.json", "boltffi/records/lock"];
+
 struct Project {
     root: PathBuf,
     build_directory: PathBuf,
@@ -50,13 +54,17 @@ struct Project {
 
 impl Project {
     fn write(name: &str, source: &str, build_directory: &Path) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "boltffi-shared-build-directory-{name}-{}",
-            std::process::id()
-        ));
-        if root.exists() {
-            fs::remove_dir_all(&root).expect("remove stale project");
-        }
+        Self::at(scratch(name), name, source, build_directory.to_path_buf())
+    }
+
+    /// A checkout of the project `name` that builds in its own `target` folder.
+    fn checkout(label: &str, name: &str, source: &str) -> Self {
+        let root = scratch(label);
+        let target = root.join("target");
+        Self::at(root, name, source, target)
+    }
+
+    fn at(root: PathBuf, name: &str, source: &str, build_directory: PathBuf) -> Self {
         let boltffi = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .expect("workspace root")
@@ -74,7 +82,7 @@ impl Project {
         fs::write(root.join("src/lib.rs"), source).expect("write source");
         Self {
             root,
-            build_directory: build_directory.to_path_buf(),
+            build_directory,
         }
     }
 
@@ -86,6 +94,27 @@ impl Project {
             ])
             .render(Target::C)
             .expect("generation succeeds");
+    }
+
+    /// Every file builds may track, by its name in the build directory.
+    fn records(&self) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut files = Vec::new();
+        let mut folders = vec![self.build_directory.join(RecordStore::DIRECTORY)];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).expect("read the records folder") {
+                let path = entry.expect("records entry").path();
+                let name = path
+                    .strip_prefix(&self.build_directory)
+                    .expect("inside the build directory");
+                if path.is_dir() {
+                    folders.push(path);
+                } else if !UNTRACKED.contains(&name.to_string_lossy().as_ref()) {
+                    files.push((name.to_path_buf(), fs::read(&path).expect("read records")));
+                }
+            }
+        }
+        files.sort();
+        files
     }
 
     fn build(&self) -> Output {
@@ -106,13 +135,14 @@ impl Drop for Project {
     }
 }
 
-fn shared_build_directory(label: &str) -> PathBuf {
+/// The path of a scratch folder that does not exist yet.
+fn scratch(label: &str) -> PathBuf {
     let directory = std::env::temp_dir().join(format!(
         "boltffi-shared-build-directory-{label}-{}",
         std::process::id()
     ));
     if directory.exists() {
-        fs::remove_dir_all(&directory).expect("remove stale build directory");
+        fs::remove_dir_all(&directory).expect("remove a stale scratch folder");
     }
     directory
 }
@@ -127,7 +157,7 @@ fn assert_builds(output: &Output) {
 
 #[test]
 fn a_project_ignores_the_records_another_project_generated() {
-    let build_directory = shared_build_directory("ignores");
+    let build_directory = scratch("ignores");
     let first = Project::write("first", DECLARED_NAMES, &build_directory);
     let second = Project::write("second", DECLARED_NAMES, &build_directory);
 
@@ -140,7 +170,7 @@ fn a_project_ignores_the_records_another_project_generated() {
 
 #[test]
 fn projects_sharing_a_build_directory_keep_their_own_records() {
-    let build_directory = shared_build_directory("keeps");
+    let build_directory = scratch("keeps");
     let first = Project::write("north", ALIASES, &build_directory);
     let second = Project::write("south", ALIASES, &build_directory);
 
@@ -152,4 +182,78 @@ fn projects_sharing_a_build_directory_keep_their_own_records() {
     assert_builds(&first_built);
     assert_builds(&second_built);
     let _ = fs::remove_dir_all(&build_directory);
+}
+
+#[test]
+fn two_checkouts_of_one_project_keep_equal_records_under_equal_names() {
+    let first = Project::checkout("checkout-a", "east", ALIASES);
+    let second = Project::checkout("checkout-b", "east", ALIASES);
+
+    first.generate();
+    second.generate();
+
+    assert!(!first.records().is_empty(), "generation keeps records");
+    assert_eq!(first.records(), second.records());
+    assert_builds(&first.build());
+    assert_builds(&second.build());
+}
+
+/// cargo writes each compile-time variable a crate read into its dependency file. The build
+/// directory's path there would make the macro library differ between checkouts.
+#[test]
+fn the_macro_library_does_not_depend_on_where_it_was_built() {
+    let project = Project::checkout("location", "west", DECLARED_NAMES);
+    assert_builds(&project.build());
+
+    let dependencies = fs::read_dir(project.build_directory.join("debug/deps"))
+        .expect("read the built artifacts")
+        .map(|entry| entry.expect("artifact").path())
+        .find(|path| {
+            path.extension().is_some_and(|extension| extension == "d")
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("boltffi_macros-"))
+        })
+        .map(|path| fs::read_to_string(path).expect("read the dependency file"))
+        .expect("the macros have a dependency file");
+
+    assert!(!dependencies.contains("env-dep:OUT_DIR"), "{dependencies}");
+}
+
+#[cfg(unix)]
+#[test]
+fn checkouts_whose_target_folders_link_to_one_place_keep_their_own_records() {
+    const RETARGETED: &str = r#"
+boltffi::scaffolding!();
+
+pub mod geo {
+    #[boltffi::data]
+    #[derive(Clone, Copy)]
+    pub struct Pair {
+        pub left: u32,
+        pub right: u32,
+    }
+}
+
+type Coordinate = geo::Pair;
+
+#[boltffi::export]
+pub fn echo(point: Coordinate) -> Coordinate {
+    point
+}
+"#;
+    let shared = scratch("linked");
+    fs::create_dir_all(&shared).expect("create the shared build directory");
+    let first = Project::checkout("linked-a", "south", ALIASES);
+    let second = Project::checkout("linked-b", "south", RETARGETED);
+    for project in [&first, &second] {
+        std::os::unix::fs::symlink(&shared, &project.build_directory).expect("link the target");
+    }
+
+    first.generate();
+    second.generate();
+    let built = [first.build(), second.build()];
+
+    let _ = fs::remove_dir_all(&shared);
+    built.iter().for_each(assert_builds);
 }

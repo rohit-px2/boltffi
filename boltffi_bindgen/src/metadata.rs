@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
-use boltffi_binding::{RawSourceRecord, RecordStore};
+use boltffi_binding::{RawSourceRecord, RecordDirectory, RecordStore};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -159,24 +159,10 @@ impl SourceMetadata {
     /// Later builds of the package read the store, so a signature naming a type through an
     /// alias or a remote path expands from the declaration rustc resolved it to.
     pub fn write_record_store(&self) -> std::io::Result<()> {
-        let Some(path) = self.build_directory.as_ref().map(|directory| {
-            directory
-                .join(RecordStore::DIRECTORY)
-                .join(RecordStore::file_name(&self.workspace_root))
-        }) else {
+        let Some(build_directory) = &self.build_directory else {
             return Ok(());
         };
-        let json = self
-            .record_store()
-            .to_json()
-            .map_err(std::io::Error::other)?;
-        if std::fs::read_to_string(&path).is_ok_and(|kept| kept == json) {
-            return Ok(());
-        }
-        if let Some(directory) = path.parent() {
-            std::fs::create_dir_all(directory)?;
-        }
-        std::fs::write(&path, json)
+        RecordDirectory::new(build_directory).write(&self.workspace_root, self.record_store())
     }
 }
 

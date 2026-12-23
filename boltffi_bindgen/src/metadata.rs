@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
-use boltffi_binding::{RawSourceRecord, RecordDirectory, RecordStore};
+use boltffi_binding::{CoveredPackage, RawSourceRecord, RecordDirectory, RecordStore};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -118,7 +118,7 @@ impl BindingMetadataBuild {
             local_packages,
             build_directory: metadata.build_directory().map(Path::to_path_buf),
             workspace_root: canonical(&metadata.workspace_root),
-            crate_directories: metadata.crate_directories(),
+            packages: metadata.covered_packages(),
         })
     }
 }
@@ -142,19 +142,22 @@ pub struct SourceMetadata {
     /// Root of the workspace, canonical, which names its store among those sharing the
     /// build directory.
     pub workspace_root: PathBuf,
-    /// Canonical manifest directories of every crate the build compiled, which the store
-    /// covers.
-    pub crate_directories: Vec<PathBuf>,
+    /// Every package of the workspace's dependency graph, which the stores cover.
+    pub packages: Vec<CoveredPackage>,
 }
 
 impl SourceMetadata {
-    /// The record store of these records, for the crates the build compiled.
+    /// One store of all these records, for every package.
     pub fn record_store(&self) -> RecordStore {
-        RecordStore::new(&self.source_records, self.crate_directories.clone())
+        let crates = self
+            .packages
+            .iter()
+            .map(|covered| covered.directory.clone());
+        RecordStore::new(&self.source_records, crates)
     }
 
-    /// Writes the records to the [`RecordStore`] in the package's build directory, unless it
-    /// already holds them.
+    /// Writes each package's records to the [`RecordDirectory`] in the package's build
+    /// directory.
     ///
     /// Later builds of the package read the store, so a signature naming a type through an
     /// alias or a remote path expands from the declaration rustc resolved it to.
@@ -162,7 +165,11 @@ impl SourceMetadata {
         let Some(build_directory) = &self.build_directory else {
             return Ok(());
         };
-        RecordDirectory::new(build_directory).write(&self.workspace_root, self.record_store())
+        RecordDirectory::new(build_directory).write(
+            &self.workspace_root,
+            &self.source_records,
+            &self.packages,
+        )
     }
 }
 
@@ -386,11 +393,15 @@ impl CargoMetadata {
             .or_else(|| self.target_directory())
     }
 
-    fn crate_directories(&self) -> Vec<PathBuf> {
+    fn covered_packages(&self) -> Vec<CoveredPackage> {
         self.packages
             .iter()
-            .filter_map(|package| package.manifest_path.parent())
-            .map(canonical)
+            .filter_map(|package| {
+                Some(CoveredPackage {
+                    package: package.info(),
+                    directory: canonical(package.manifest_path.parent()?),
+                })
+            })
             .collect()
     }
 

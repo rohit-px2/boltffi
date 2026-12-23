@@ -24,8 +24,8 @@ use std::collections::{HashMap, HashSet};
 
 use boltffi_ast::{PackageInfo, Path, PathRoot, PathSegment};
 use boltffi_binding::{
-    Native, RawSourceRecord, SELF_ID, SLOT_ID_PREFIX, SourceFragment, SurfaceLower, Wasm32,
-    aggregate_invocation, lower_invocation,
+    Native, RawSourceRecord, RecordStore, SELF_ID, SLOT_ID_PREFIX, SourceFragment, SurfaceLower,
+    Wasm32, aggregate_invocation, lower_invocation,
 };
 use boltffi_scan::SlotSource;
 use proc_macro2::{Delimiter, Literal, Span, TokenStream, TokenTree};
@@ -177,6 +177,36 @@ impl Build {
     }
 }
 
+/// Names everything outside the crate's own sources that decides how it expands, so that
+/// cargo and compiler caches notice a change: which kind of build runs, which portable store
+/// it names, and the store itself.
+///
+/// A crate without a store must not pass for one that has a store, or the other way round.
+/// A cache may remember which files a crate read and skip asking rustc again while the
+/// workspace is unchanged, and it does not watch the build directory, where a store appears.
+/// The compiler's own file stands in for the missing store: a crate that reads a file outside
+/// the workspace is asked for its files every time.
+pub(crate) fn tracked_inputs() -> TokenStream {
+    let portable = RecordStore::PORTABLE_ENV;
+    let file = match Build::current() {
+        Build::SourceRecords => None,
+        Build::Wrappers => Store::find()
+            .map(|store| store.path().to_path_buf())
+            .or_else(|| std::env::current_exe().ok()),
+    };
+    let file = file.map(|file| {
+        let file = file.to_string_lossy();
+        quote! {
+            const _: &[u8] = ::core::include_bytes!(#file);
+        }
+    });
+    quote! {
+        const _: ::core::option::Option<&str> = ::core::option_env!(#SOURCE_RECORDS_ENV);
+        const _: ::core::option::Option<&str> = ::core::option_env!(#portable);
+        #file
+    }
+}
+
 /// Expands `item`, whose tokens the caller emits separately. A declared type's lane is
 /// defined here, before anything resolves, so types that refer to each other never wait on
 /// one another; only customs, whose repr lowers through them, define theirs once their
@@ -195,11 +225,12 @@ pub(crate) fn start(kind: Kind, attribute: TokenStream, item: TokenStream) -> To
         )
         .to_compile_error();
     }
-    let scaffolded = (kind != Kind::Pool).then(|| {
-        quote! {
+    let scaffolded = match kind {
+        Kind::Pool => tracked_inputs(),
+        _ => quote! {
             const _: ::core::marker::PhantomData<crate::BoltffiScaffolding> = ::core::marker::PhantomData;
-        }
-    });
+        },
+    };
     if Build::current() == Build::SourceRecords {
         let codecs = match kind {
             Kind::Data | Kind::Error => records_build_codecs(&item),
@@ -842,22 +873,11 @@ fn selected_id(
     krate: &str,
     target: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
-    let id = match fragment {
-        SourceFragment::Record(def) => def.id.as_str(),
-        SourceFragment::Enum(def) => def.id.as_str(),
-        SourceFragment::Function(def) => def.id.as_str(),
-        SourceFragment::Class(def) => def.id.as_str(),
-        SourceFragment::Trait(def) => def.id.as_str(),
-        SourceFragment::Stream(def) => def.id.as_str(),
-        SourceFragment::Constant(def) => def.id.as_str(),
-        SourceFragment::Custom(def) => def.id.as_str(),
-        SourceFragment::Methods { .. } => return target(),
-        SourceFragment::InternedStringPool { .. } | SourceFragment::Unsupported { .. } => {
-            return None;
-        }
-    };
-    id.strip_prefix(SELF_ID)
-        .map(|rest| format!("{krate}{rest}"))
+    match fragment {
+        SourceFragment::Methods { .. } => target(),
+        SourceFragment::InternedStringPool { .. } => None,
+        declared => declared.declared_id(krate),
+    }
 }
 
 fn render(

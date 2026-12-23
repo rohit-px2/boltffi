@@ -107,7 +107,52 @@ pub enum TypeNode {
     },
 }
 
+impl SourceFragment {
+    /// The id the fragment declares once `krate` compiled it. A methods block declares none,
+    /// because it adds to a declaration of its own.
+    pub fn declared_id(&self, krate: &str) -> Option<String> {
+        let id = match self {
+            Self::Record(def) => def.id.as_str(),
+            Self::Enum(def) => def.id.as_str(),
+            Self::Function(def) => def.id.as_str(),
+            Self::Class(def) => def.id.as_str(),
+            Self::Trait(def) => def.id.as_str(),
+            Self::Stream(def) => def.id.as_str(),
+            Self::Constant(def) => def.id.as_str(),
+            Self::Custom(def) => def.id.as_str(),
+            Self::InternedStringPool { id, .. } => id.as_str(),
+            Self::Methods { .. } | Self::Unsupported { .. } => return None,
+        };
+        id.strip_prefix(SELF_ID)
+            .map(|rest| format!("{krate}{rest}"))
+    }
+}
+
 impl TypeNode {
+    /// Visits each declaration the node names, depth first, with the argument positions that
+    /// lead to it from the node itself.
+    pub fn declarations(&self, visit: &mut impl FnMut(&str, &[usize])) {
+        self.declarations_from(&mut Vec::new(), visit);
+    }
+
+    fn declarations_from(
+        &self,
+        positions: &mut Vec<usize>,
+        visit: &mut impl FnMut(&str, &[usize]),
+    ) {
+        match self {
+            Self::Id { id } => visit(&crate_scoped(id), positions),
+            Self::Prim { .. } => {}
+            Self::Shape { args, .. } => {
+                for (position, arg) in args.iter().enumerate() {
+                    positions.push(position);
+                    arg.declarations_from(positions, visit);
+                    positions.pop();
+                }
+            }
+        }
+    }
+
     fn crate_scoped(self) -> Self {
         match self {
             Self::Id { id } => Self::Id {

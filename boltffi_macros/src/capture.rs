@@ -228,17 +228,12 @@ pub(crate) fn scaffolding_tokens() -> TokenStream {
             ::core::compile_error!("BoltFFI: `CARGO_CRATE_NAME` is not set");
         },
     };
-    let store = crate::lane::Store::find().map(|store| {
-        let path = store.path().to_string_lossy().into_owned();
-        quote! {
-            const _: &[u8] = ::core::include_bytes!(#path);
-        }
-    });
+    let inputs = crate::lane::tracked_inputs();
     quote! {
         #[doc(hidden)]
         pub enum BoltffiScaffolding {}
         #linkage
-        #store
+        #inputs
     }
 }
 

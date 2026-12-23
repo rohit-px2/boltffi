@@ -5,10 +5,13 @@
 //! two crates cannot share them without a dependency cycle, so `boltffi_tests` pins the
 //! round-trip between the const writer and this reader.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use boltffi_ast::PackageInfo;
 use serde::{Deserialize, Serialize};
+
+use super::{SourceFragment, TypeNode};
 
 /// Frame marker for one per-invocation source record.
 pub const SOURCE_RECORD_MAGIC: &[u8; 8] = b"BFFISRC1";
@@ -35,6 +38,32 @@ pub struct RawSourceRecord {
     pub slots: Vec<String>,
     /// JSON payload describing the invocation's declaration.
     pub json: Vec<u8>,
+}
+
+impl RawSourceRecord {
+    /// The crate that compiled the emitting invocation.
+    pub fn crate_name(&self) -> &str {
+        self.module.split("::").next().unwrap_or(&self.module)
+    }
+
+    /// The canonical id of the declaration the record describes.
+    pub fn declared_id(&self) -> Option<String> {
+        serde_json::from_slice::<SourceFragment>(&self.json)
+            .ok()?
+            .declared_id(self.crate_name())
+    }
+
+    /// The ids of the declarations the record's slots name. A slot that does not parse names
+    /// none here; aggregation and expansion both report it.
+    fn referenced_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for slot in &self.slots {
+            if let Ok(node) = serde_json::from_str::<TypeNode>(slot) {
+                node.declarations(&mut |id, _| ids.push(id.to_owned()));
+            }
+        }
+        ids
+    }
 }
 
 /// Bytes read from a compiled artifact's source-record section.
@@ -220,14 +249,24 @@ impl std::fmt::Display for SourceRecordError {
 
 impl std::error::Error for SourceRecordError {}
 
-/// The source records of a workspace's last records build, kept in Cargo's build directory.
+/// A package of a records build and the canonical directory of its manifest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CoveredPackage {
+    /// The package, as its records name it.
+    pub package: PackageInfo,
+    /// The canonical directory of its manifest.
+    pub directory: PathBuf,
+}
+
+/// Source records of a workspace's last records build, kept for the builds after it.
 ///
-/// `boltffi generate` writes the store after its records build, into the build directory
-/// that ordinary builds of the workspace use. Later builds read it so an invocation learns
-/// which declaration every type it names resolves to, as rustc resolved it, whatever
-/// spelling the signature uses.
+/// `boltffi generate` writes one store per package after its records build, into the build
+/// directory that ordinary builds of the workspace use. Later builds read them so an
+/// invocation learns which declaration every type it names resolves to, as rustc resolved it,
+/// whatever spelling the signature uses. A crate tracks its own package's store and reads no
+/// other, so a changed declaration recompiles the crates that reach it and no others.
 ///
-/// Workspaces that share a build directory keep one store each (see
+/// Workspaces that share a build directory keep their stores apart (see
 /// [`RecordDirectory`](super::RecordDirectory)), and a store lists the crates it covers, so a
 /// crate never reads the records of another workspace.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -286,6 +325,49 @@ impl RecordStore {
             crates,
             records,
         }
+    }
+
+    /// One store for each of `packages`, also for those without records, so that a crate has
+    /// a store to track before its first declaration appears.
+    ///
+    /// A store holds the package's own records and every declaration they reach through
+    /// their slots. Of declarations that share an id it takes the last in record order, the
+    /// one a store of all records resolves the id to.
+    pub fn per_package(
+        records: &[RawSourceRecord],
+        packages: &[CoveredPackage],
+    ) -> Vec<(PackageInfo, Self)> {
+        let sorted = Self::new(records, []).records();
+        let declared = sorted
+            .iter()
+            .enumerate()
+            .filter_map(|(index, record)| Some((record.declared_id()?, index)))
+            .collect::<HashMap<_, _>>();
+        let references = sorted
+            .iter()
+            .map(|record| {
+                record
+                    .referenced_ids()
+                    .iter()
+                    .filter_map(|id| declared.get(id).copied())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let mut by_identity = packages.iter().collect::<Vec<_>>();
+        by_identity.sort_by(|left, right| identity(&left.package).cmp(&identity(&right.package)));
+        by_identity
+            .chunk_by(|left, right| left.package == right.package)
+            .map(|same| {
+                let package = &same[0].package;
+                let own = (0..sorted.len()).filter(|index| sorted[*index].package == *package);
+                let kept = reached(own.collect(), &references)
+                    .into_iter()
+                    .map(|index| sorted[index].clone())
+                    .collect::<Vec<_>>();
+                let crates = same.iter().map(|covered| covered.directory.clone());
+                (package.clone(), Self::new(&kept, crates))
+            })
+            .collect()
     }
 
     /// Returns whether the store holds the records of the crate whose canonical manifest
@@ -363,6 +445,22 @@ impl RecordStore {
     }
 }
 
+fn identity(package: &PackageInfo) -> (&str, Option<&str>) {
+    (&package.name, package.version.as_deref())
+}
+
+/// `start` and every record it leads to through `references`, in order.
+fn reached(start: Vec<usize>, references: &[Vec<usize>]) -> Vec<usize> {
+    let mut seen = vec![false; references.len()];
+    let mut pending = start;
+    while let Some(index) = pending.pop() {
+        if !std::mem::replace(&mut seen[index], true) {
+            pending.extend(&references[index]);
+        }
+    }
+    (0..seen.len()).filter(|index| seen[*index]).collect()
+}
+
 /// `path` relative to `root`, or `None` when it lies elsewhere. The parts are joined with
 /// `/`, so a store written on Windows reads on other hosts.
 fn relative(root: &Path, path: &Path) -> Option<PathBuf> {
@@ -415,6 +513,130 @@ mod tests {
         assert_eq!(store(&records), first);
         records.reverse();
         assert_eq!(store(&records), first);
+    }
+
+    fn declared(krate: &str, name: &str, fields: &str, slots: &[&str]) -> RawSourceRecord {
+        RawSourceRecord {
+            package: PackageInfo::new(krate, None),
+            module: krate.to_owned(),
+            slots: slots.iter().map(|slot| (*slot).to_owned()).collect(),
+            json: format!(
+                r#"{{"interned_string_pool":{{"id":"$self::{name}","values":[{fields}]}}}}"#
+            )
+            .into_bytes(),
+        }
+    }
+
+    /// `app::Route` holds `app::Leg`s, whose slots name `units::Length` as some spelling
+    /// resolved it. `maps` declares nothing yet.
+    fn workspace_records() -> Vec<RawSourceRecord> {
+        let leg = r#"{"shape":"Vec","args":[{"id":"app::Leg","fingerprint":"1"}]}"#;
+        vec![
+            declared("units", "Length", "", &[]),
+            declared("units", "Mass", "", &[]),
+            declared(
+                "app",
+                "Leg",
+                "",
+                &[r#"{"id":"units::si::Length","fingerprint":"1"}"#],
+            ),
+            declared("app", "Route", "", &[leg]),
+        ]
+    }
+
+    fn stores(records: &[RawSourceRecord]) -> Vec<(PackageInfo, RecordStore)> {
+        let packages = ["app", "maps", "units"].map(|name| CoveredPackage {
+            package: PackageInfo::new(name, None),
+            directory: Path::new("/work").join(name),
+        });
+        RecordStore::per_package(records, &packages)
+    }
+
+    #[test]
+    fn a_change_reaches_the_stores_of_the_packages_that_can_read_it_and_no_others() {
+        let changed = |index: usize, record: RawSourceRecord| {
+            let mut records = workspace_records();
+            records[index] = record;
+            records
+        };
+        let with = |record: RawSourceRecord| {
+            let mut records = workspace_records();
+            records.push(record);
+            records
+        };
+        let without = |index: usize| {
+            let mut records = workspace_records();
+            records.remove(index);
+            records
+        };
+        let new_slot = r#"{"id":"units::si::Length","fingerprint":"2"}"#;
+        let retargeted = r#"{"id":"units::Mass","fingerprint":"1"}"#;
+        let cases: [(&str, Vec<RawSourceRecord>, &[&str]); 9] = [
+            ("nothing", workspace_records(), &[]),
+            (
+                "own type",
+                changed(3, declared("app", "Route", "\"x\"", &[])),
+                &["app"],
+            ),
+            (
+                "type reached through another record of another crate",
+                changed(0, declared("units", "Length", "\"x\"", &[])),
+                &["app", "units"],
+            ),
+            (
+                "type no other package reaches",
+                changed(1, declared("units", "Mass", "\"x\"", &[])),
+                &["units"],
+            ),
+            (
+                "only a slot",
+                changed(2, declared("app", "Leg", "", &[new_slot])),
+                &["app"],
+            ),
+            (
+                "alias target",
+                changed(2, declared("app", "Leg", "", &[retargeted])),
+                &["app"],
+            ),
+            (
+                "first type of a package",
+                with(declared("maps", "Tile", "", &[])),
+                &["maps"],
+            ),
+            ("type removed", without(3), &["app"]),
+            ("referenced type removed", without(0), &["app", "units"]),
+        ];
+
+        let before = stores(&workspace_records());
+        for (label, records, expected) in cases {
+            let changed = stores(&records)
+                .into_iter()
+                .zip(&before)
+                .filter(|(after, before)| after != *before)
+                .map(|((package, _), _)| package.name)
+                .collect::<Vec<_>>();
+            assert_eq!(changed, expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_packages_store_resolves_what_it_reaches_to_the_same_record_as_the_whole_store() {
+        let mut records = workspace_records();
+        records.push(RawSourceRecord {
+            package: PackageInfo::new("units", Some("2.0.0".to_owned())),
+            ..declared("units", "Length", "\"newer\"", &[])
+        });
+        let last = |records: &[RawSourceRecord]| {
+            records
+                .iter()
+                .rfind(|record| record.declared_id().as_deref() == Some("units::Length"))
+                .cloned()
+        };
+
+        let whole = RecordStore::new(&records, []).records();
+        let (_, app) = &stores(&records)[0];
+        assert!(last(&whole).is_some());
+        assert_eq!(last(&app.records()), last(&whole));
     }
 
     #[test]

@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::SystemTime;
 
-use boltffi_binding::{RawSourceRecord, RecordStore, SELF_ID, SourceFragment, TypeNode};
+use boltffi_ast::PackageInfo;
+use boltffi_binding::{RawSourceRecord, RecordStore, SourceFragment, TypeNode};
 use boltffi_scan::SlotSource;
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
@@ -20,7 +21,7 @@ pub struct Store {
     modified: SystemTime,
     contents: RecordStore,
     records: Vec<RawSourceRecord>,
-    by_fragment: HashMap<String, usize>,
+    by_fragment: HashMap<(PackageInfo, String), usize>,
     by_declaration: HashMap<String, usize>,
 }
 
@@ -61,10 +62,11 @@ impl Store {
         if portable.is_some() {
             return portable;
         }
+        let package = current_package();
         build_directory::records()?
             .workspaces()
             .iter()
-            .filter_map(|records| Self::load(records.store_file(), records.workspace()))
+            .filter_map(|records| Self::load(records.store_file(&package), records.workspace()))
             .filter(covering)
             .max_by_key(|store| store.modified)
     }
@@ -104,12 +106,15 @@ impl Store {
         let by_fragment = records
             .iter()
             .enumerate()
-            .map(|(index, record)| (String::from_utf8_lossy(&record.json).into_owned(), index))
+            .map(|(index, record)| {
+                let json = String::from_utf8_lossy(&record.json).into_owned();
+                ((record.package.clone(), json), index)
+            })
             .collect();
         let by_declaration = records
             .iter()
             .enumerate()
-            .filter_map(|(index, record)| Some((declared_id(record)?, index)))
+            .filter_map(|(index, record)| Some((record.declared_id()?, index)))
             .collect();
         Some(Self {
             path,
@@ -123,6 +128,7 @@ impl Store {
 }
 
 impl Store {
+    /// The one file the macros read records from, which the crate tracks.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -161,10 +167,12 @@ impl Store {
             .collect()
     }
 
+    /// The record of an invocation in the package being compiled. The declarations a store
+    /// holds from other packages are only reached through one.
     fn record(&self, fragment: &SourceFragment) -> Option<&RawSourceRecord> {
         let json = serde_json::to_string(fragment).ok()?;
         self.by_fragment
-            .get(&json)
+            .get(&(current_package(), json))
             .map(|index| &self.records[*index])
     }
 
@@ -191,7 +199,7 @@ impl Store {
                     .ok_or_else(|| format!("the record store resolves no `{path}`"))?;
                 let node = type_node(descriptor)?;
                 let mut reached = Vec::new();
-                declarations(&node, &mut Vec::new(), &mut |id, positions| {
+                node.declarations(&mut |id, positions| {
                     let path = positions.iter().fold(path.clone(), |container, position| {
                         format!("{alias}<{container}, {position}>")
                     });
@@ -237,7 +245,7 @@ impl Store {
             .map(|index| &self.records[*index])
             .ok_or_else(|| format!("the record store declares no `{id}`"))?;
         let own = Entry {
-            module: crate_of(record).to_owned(),
+            module: record.crate_name().to_owned(),
             slots: record
                 .slots
                 .iter()
@@ -248,13 +256,9 @@ impl Store {
         };
         let mut reached = Vec::new();
         record.slots.iter().try_for_each(|descriptor| {
-            declarations(
-                &type_node(descriptor)?,
-                &mut Vec::new(),
-                &mut |slot_id, _| {
-                    reached.push(slot_id.to_owned());
-                },
-            );
+            type_node(descriptor)?.declarations(&mut |slot_id, _| {
+                reached.push(slot_id.to_owned());
+            });
             Ok::<_, String>(())
         })?;
         reached.iter().try_fold(vec![own], |mut entries, slot_id| {
@@ -298,51 +302,18 @@ fn resolution_check(slot: &SlotSource, descriptor: &str) -> TokenStream {
     }
 }
 
-fn fragment_of(record: &RawSourceRecord) -> Option<SourceFragment> {
-    serde_json::from_slice(&record.json).ok()
-}
-
-fn crate_of(record: &RawSourceRecord) -> &str {
-    record.module.split("::").next().unwrap_or(&record.module)
-}
-
-fn declared_id(record: &RawSourceRecord) -> Option<String> {
-    let krate = crate_of(record);
-    match fragment_of(record)? {
-        SourceFragment::InternedStringPool { id, .. } => id
-            .strip_prefix(SELF_ID)
-            .map(|rest| format!("{krate}{rest}")),
-        fragment => selected_id(&fragment, krate, || None),
-    }
+/// The package being compiled, as its records name it.
+fn current_package() -> PackageInfo {
+    PackageInfo::new(
+        std::env::var("CARGO_PKG_NAME").unwrap_or_default(),
+        std::env::var("CARGO_PKG_VERSION")
+            .ok()
+            .filter(|version| !version.is_empty()),
+    )
 }
 
 fn type_node(descriptor: &str) -> Result<TypeNode, String> {
     serde_json::from_str(descriptor).map_err(|error| error.to_string())
-}
-
-/// Visits each declaration a slot descriptor names, depth first, with the argument
-/// positions that lead to it from the slot's own type.
-fn declarations(
-    node: &TypeNode,
-    positions: &mut Vec<usize>,
-    visit: &mut impl FnMut(&str, &[usize]),
-) {
-    match node {
-        TypeNode::Id { id } => visit(&crate_scoped(id), positions),
-        TypeNode::Prim { .. } => {}
-        TypeNode::Shape { args, .. } => args.iter().enumerate().for_each(|(position, arg)| {
-            positions.push(position);
-            declarations(arg, positions, visit);
-            positions.pop();
-        }),
-    }
-}
-
-fn crate_scoped(id: &str) -> String {
-    match (id.split_once("::"), id.rsplit_once("::")) {
-        (Some((krate, _)), Some((_, name))) => format!("{krate}::{name}"),
-        _ => id.to_owned(),
-    }
 }
 
 #[cfg(test)]

@@ -117,6 +117,20 @@ impl Project {
         files
     }
 
+    /// What cargo and compiler caches know about the inputs of a built crate.
+    fn dependencies(&self, name: &str) -> String {
+        fs::read_dir(self.build_directory.join("debug/deps"))
+            .expect("read the built artifacts")
+            .map(|entry| entry.expect("artifact").path())
+            .find(|path| {
+                let file = path.file_name().unwrap_or_default().to_string_lossy();
+                file.strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with(['-', '.']) && rest.ends_with(".d"))
+            })
+            .map(|path| fs::read_to_string(path).expect("read the dependency file"))
+            .expect("the crate has a dependency file")
+    }
+
     fn build(&self) -> Output {
         Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
             .args(["build", "--quiet", "--lib", "--manifest-path"])
@@ -198,6 +212,36 @@ fn two_checkouts_of_one_project_keep_equal_records_under_equal_names() {
     assert_builds(&second.build());
 }
 
+/// A crate with a store, one without and one of a records build expand differently from equal
+/// sources, so each has to name what sets it apart.
+#[test]
+fn a_crate_names_what_decided_its_expansion() {
+    let project = Project::checkout("inputs", "center", DECLARED_NAMES);
+    assert_builds(&project.build());
+    let without_store = project.dependencies("center");
+    project.generate();
+    fs::remove_dir_all(project.build_directory.join("debug")).expect("start the build over");
+    assert_builds(&project.build());
+    let with_store = project.dependencies("center");
+
+    for dependencies in [&without_store, &with_store] {
+        assert!(
+            dependencies.contains("env-dep:BOLTFFI_SOURCE_RECORDS"),
+            "{dependencies}"
+        );
+    }
+    assert!(with_store.contains("boltffi/records/"), "{with_store}");
+    assert!(
+        without_store
+            .lines()
+            .filter_map(|line| line.strip_suffix(':'))
+            .any(
+                |file| Path::new(file).is_absolute() && !Path::new(file).starts_with(&project.root)
+            ),
+        "without a store the crate names a file outside its workspace: {without_store}"
+    );
+}
+
 /// cargo writes each compile-time variable a crate read into its dependency file. The build
 /// directory's path there would make the macro library differ between checkouts.
 #[test]
@@ -205,17 +249,7 @@ fn the_macro_library_does_not_depend_on_where_it_was_built() {
     let project = Project::checkout("location", "west", DECLARED_NAMES);
     assert_builds(&project.build());
 
-    let dependencies = fs::read_dir(project.build_directory.join("debug/deps"))
-        .expect("read the built artifacts")
-        .map(|entry| entry.expect("artifact").path())
-        .find(|path| {
-            path.extension().is_some_and(|extension| extension == "d")
-                && path
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with("boltffi_macros-"))
-        })
-        .map(|path| fs::read_to_string(path).expect("read the dependency file"))
-        .expect("the macros have a dependency file");
+    let dependencies = project.dependencies("boltffi_macros");
 
     assert!(!dependencies.contains("env-dep:OUT_DIR"), "{dependencies}");
 }
